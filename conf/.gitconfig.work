@@ -5,7 +5,4 @@
 
 # use ssh, not https
 [url "git@validity-github:"]
-	insteadOf = https://github.com/
-
-[url "git@validity-github:"]
 	insteadOf = git@github.com:
