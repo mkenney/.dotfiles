@@ -1,5 +1,20 @@
 $include /etc/inputrc
 
+# Cursor Movement
+# • Control + A / E: Jump to the beginning or end of the line
+# • Control + F / B: Move cursor one character forward or backward
+# • Control + P / N : Move up one line (or previous command) or down one line (or next command)
+# • Option + → / ←: Move cursor one word forward or backward
+# • Escape then F: Move one word forward
+# • Escape then B: Move one word backward
+#
+# Text Editing & Deletion
+# • Control + H / D: Backspace or delete character forward
+# • Control + U / K: Clear from cursor to the start or end of the line
+# • Control + W / Y: Delete one word backward or paste the last cut text
+# • Control + T / Escape + T: Swap the last two characters or words
+# • Control + _: Undo the last action
+
 # history search
 "\er": "\C-r"                    # alias meta-r to ctrl-r
 "\e[5~": history-search-backward # page up

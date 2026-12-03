@@ -2,6 +2,10 @@
 bindkey -e
 bindkey \^U backward-kill-line # make ctrl-u work like bash
 
+# Swap the last two characters before the cursor
+stty status undef
+bindkey \^T transpose-chars
+
 # remove special characters from being word characters in movement and editing
 export WORDCHARS="|"
 

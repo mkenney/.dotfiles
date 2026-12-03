@@ -30,6 +30,7 @@
     whitespace = fix,-indent-with-non-tab,trailing-space,cr-at-eol
     excludesfile = ~/.gitignore_global
     editor = vim
+	sshCommand = /usr/bin/ssh
 
 # diff / merge
 [pager]
@@ -104,6 +105,8 @@
 [includeIf "gitdir:~/src/github.com/ReturnPath/**"]
     path = ~/.dotfiles/conf/.gitconfig.work
 [includeIf "gitdir:~/src/github.com/250ok/**"]
+    path = ~/.dotfiles/conf/.gitconfig.work
+[includeIf "gitdir:~/src/github.com/LitmusEng/**"]
     path = ~/.dotfiles/conf/.gitconfig.work
 
 [filter "lfs"]
