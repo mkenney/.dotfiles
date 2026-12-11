@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Reopen the Claude Code sessions from the last snapshot, one tmux pane each.
+
+Reads ~/.local/state/claude-sessions/latest.json (written every minute by
+claude-session-snapshot) or the snapshot file given as an argument. Prints the
+plan, asks before opening anything, then opens one tmux window per original
+window, with one pane per session running `claude --resume <id>` in the
+session's directory. Panes keep their original order.
+
+Skipped, and listed as such:
+  - sessions whose pane label ends in "done" (pass --all to include them);
+  - sessions a running Claude process already has open: resuming one twice
+    would make two processes write the same transcript.
+
+Usage:
+  claude-session-restore [--all] [--dry-run] [--target <tmux session>] [snapshot.json]
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+DEFAULT_SNAPSHOT = os.path.expanduser("~/.local/state/claude-sessions/latest.json")
+
+
+def running_session_ids():
+    """Session IDs held by live Claude processes, from ~/.claude/sessions/."""
+    held = set()
+    for path in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
+        try:
+            with open(path) as handle:
+                record = json.load(handle)
+            os.kill(int(record["pid"]), 0)
+        except (OSError, ValueError, KeyError, ProcessLookupError):
+            continue
+        held.add(record.get("sessionId"))
+    return held
+
+
+def is_done(title):
+    """True when the pane label's last segment is the workflow step `done`."""
+    return title.rsplit("•", 1)[-1].strip() == "done"
+
+
+def window_key(location):
+    """'default:1.4' -> ('default', 1, 4); anything else sorts last."""
+    match = re.fullmatch(r"(.+):(\d+)\.(\d+)", location)
+    if not match:
+        return ("~", 1 << 30, 1 << 30)
+    return (match.group(1), int(match.group(2)), int(match.group(3)))
+
+
+def tmux(*args):
+    return subprocess.run(["tmux", *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("snapshot", nargs="?", default=DEFAULT_SNAPSHOT)
+    parser.add_argument("--all", action="store_true", help="also reopen sessions labeled done")
+    parser.add_argument("--dry-run", action="store_true", help="print the plan and open nothing")
+    parser.add_argument("--target", default="default", help="tmux session to open the windows in")
+    options = parser.parse_args()
+
+    with open(options.snapshot) as handle:
+        snapshot = json.load(handle)
+    held = running_session_ids()
+
+    reopen, skipped = [], []
+    for entry in sorted(snapshot["sessions"], key=lambda item: window_key(item["location"])):
+        label = entry["title"] or entry["name"] or "(no title)"
+        if entry["session_id"] in held:
+            skipped.append((entry, label, "already open in a running Claude process"))
+        elif is_done(entry["title"]) and not options.all:
+            skipped.append((entry, label, "labeled done (use --all to include)"))
+        else:
+            reopen.append((entry, label))
+
+    print(f"Snapshot taken {snapshot['taken_at']}: {options.snapshot}\n")
+    print(f"Reopen ({len(reopen)}):")
+    for entry, label in reopen:
+        print(f"  {entry['location']:<14} {label}")
+        print(f"  {'':<14} cd {entry['cwd']} && claude --resume {entry['session_id']}")
+    if skipped:
+        print(f"\nSkip ({len(skipped)}):")
+        for entry, label, reason in skipped:
+            print(f"  {entry['location']:<14} {label}  [{reason}]")
+    if not reopen:
+        print("\nNothing to reopen.")
+        return 0
+    if options.dry_run:
+        return 0
+    if not sys.stdin.isatty():
+        print("\nNot a terminal, so not asking; run it in a terminal to open the panes.", file=sys.stderr)
+        return 1
+    if input(f"\nOpen {len(reopen)} sessions in tmux session '{options.target}'? [y/N] ").strip().lower() != "y":
+        print("Nothing opened.")
+        return 0
+
+    shell = os.environ.get("SHELL", "/bin/zsh")
+    by_window = {}
+    for entry, label in reopen:
+        session, window, _ = window_key(entry["location"])
+        by_window.setdefault((session, window), []).append((entry, label))
+
+    for (_, window), group in by_window.items():
+        name = f"restored-{window}" if window < (1 << 30) else "restored"
+        pane_ids = []
+        for position, (entry, label) in enumerate(group):
+            # Keep a shell in the pane after Claude exits, so it doesn't vanish.
+            command = f"claude --resume {shlex.quote(entry['session_id'])}; exec {shlex.quote(shell)}"
+            if position == 0:
+                pane = tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"{options.target}:",
+                            "-n", name, "-c", entry["cwd"], command)
+            else:
+                pane = tmux("split-window", "-d", "-v", "-P", "-F", "#{pane_id}", "-t", pane_ids[-1],
+                            "-c", entry["cwd"], command)
+                tmux("select-layout", "-t", pane, "even-vertical")
+            tmux("select-pane", "-t", pane, "-T", label)
+            pane_ids.append(pane)
+        print(f"Opened window '{name}' with {len(pane_ids)} pane(s).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

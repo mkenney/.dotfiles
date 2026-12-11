@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Record every live Claude Code session and the tmux pane it runs in.
+
+Writes ~/.local/state/claude-sessions/latest.md (plus a timestamped copy, the
+newest 50 kept) and latest.json, which claude-session-restore reads. Each entry gives the pane, its title (the workflow label), the
+session's directory and the exact `claude --resume` command, so after a crash
+the sessions to resume are the ones in the last snapshot, and nothing else.
+
+Source: ~/.claude/sessions/<pid>.json, which Claude Code writes for each running
+interactive session. This is Claude Code's internal state, not a documented
+interface; check that the file still has `pid`, `sessionId`, `cwd` and `tmux`
+after a Claude Code update.
+"""
+import glob
+import json
+import os
+import subprocess
+import time
+
+STATE_DIR = os.path.expanduser("~/.local/state/claude-sessions")
+KEEP = 50
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def tmux_panes():
+    """pane id -> (location, title, window name)."""
+    try:
+        output = subprocess.run(
+            ["tmux", "list-panes", "-a", "-F",
+             "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{window_name}\t#{pane_title}"],
+            capture_output=True, text=True, timeout=5, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    panes = {}
+    for line in output.splitlines():
+        pane_id, location, window_name, title = (line.split("\t") + ["", "", ""])[:4]
+        panes[pane_id] = (location, title, window_name)
+    return panes
+
+
+def main():
+    panes = tmux_panes()
+    sessions = []
+    for path in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
+        try:
+            with open(path) as handle:
+                record = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if record.get("kind") != "interactive" or not alive(record.get("pid", 0)):
+            continue
+        pane_id = (record.get("tmux") or "").rsplit(".", 1)[-1]
+        location, title, _ = panes.get(pane_id, ("not in tmux", "", ""))
+        sessions.append((location, title, record))
+
+    def sort_key(item):
+        location = item[0]
+        try:
+            session, rest = location.split(":", 1)
+            window, pane = rest.split(".", 1)
+            return (session, int(window), int(pane))
+        except ValueError:
+            return (location, 0, 0)
+
+    sessions.sort(key=sort_key)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S %Z")
+    entries = [
+        {
+            "location": location,
+            "title": title,
+            "name": record.get("name", ""),
+            "status": record.get("status", ""),
+            "cwd": record["cwd"],
+            "session_id": record["sessionId"],
+        }
+        for location, title, record in sessions
+    ]
+    lines = [f"# Claude sessions live at {stamp}", ""]
+    for location, title, record in sessions:
+        lines += [
+            f"## {location} · {title or record.get('name') or '(no title)'}",
+            f"- status: {record.get('status', '?')}, name: {record.get('name', '')}",
+            "```",
+            f"cd {record['cwd']}",
+            f"claude --resume {record['sessionId']}",
+            "```",
+            "",
+        ]
+    if not sessions:
+        lines.append("No live Claude sessions.")
+    text = "\n".join(lines) + "\n"
+
+    os.makedirs(STATE_DIR, exist_ok=True)
+
+    # Machine-readable copy for claude-session-restore, written every run.
+    latest_json = os.path.join(STATE_DIR, "latest.json")
+    with open(latest_json + ".tmp", "w") as handle:
+        json.dump({"taken_at": stamp, "sessions": entries}, handle, indent=2)
+    os.replace(latest_json + ".tmp", latest_json)
+
+    latest = os.path.join(STATE_DIR, "latest.md")
+    try:
+        with open(latest) as handle:
+            previous = handle.read().split("\n", 1)[-1]
+    except OSError:
+        previous = None
+    if previous == text.split("\n", 1)[-1]:
+        return  # nothing changed since the last snapshot
+    temporary = latest + ".tmp"
+    with open(temporary, "w") as handle:
+        handle.write(text)
+    os.replace(temporary, latest)
+    with open(os.path.join(STATE_DIR, time.strftime("%Y%m%d-%H%M%S.md")), "w") as handle:
+        handle.write(text)
+    history = sorted(glob.glob(os.path.join(STATE_DIR, "2*.md")))
+    for old in history[:-KEEP]:
+        os.remove(old)
+
+
+if __name__ == "__main__":
+    main()

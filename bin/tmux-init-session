@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# tmux-init-session -- create the detached 'default' tmux session with its
+# standard windows, unless it already exists.
+#
+# Run two ways:
+#   - by the LaunchAgent ~/Library/LaunchAgents/local.tmux-default.plist at
+#     login, so the tmux server belongs to launchd rather than to a terminal
+#     app. A server started from inside a terminal app is ended along with the
+#     app when it is force-quit (Option+Command+Esc runs loginwindow's
+#     terminateAppAndSubprocesses); a launchd-started one survives.
+#   - by bin/tmux.sh, as a fallback when that LaunchAgent is not installed.
+#
+# Usage: tmux-init-session [-L <socket name>]   (-L only for testing)
+
+set -uo pipefail
+IFS=$'\n\t'
+
+SESSION=default
+SOCKET=()
+if [ "${1:-}" = "-L" ] && [ -n "${2:-}" ]; then
+    SOCKET=(-L "$2")
+fi
+
+tm() { env tmux "${SOCKET[@]+"${SOCKET[@]}"}" "$@"; }
+
+if tm has-session -t "=$SESSION" 2>/dev/null; then
+    exit 0
+fi
+
+echo "initializing $SESSION session..."
+
+tm -2 new-session -d -s "$SESSION"
+
+tm rename-window     -t "$SESSION:0" 'scratch'
+tm new-window        -t "$SESSION:1"
+tm new-window        -t "$SESSION:2"
+tm new-window        -t "$SESSION:3"
+tm new-window        -t "$SESSION:4"
+tm new-window        -t "$SESSION:5"
+
+# set recently used order
+tm select-window     -t "$SESSION:5"
+tm select-window     -t "$SESSION:4"
+tm select-window     -t "$SESSION:3"
+tm select-window     -t "$SESSION:2"
+tm select-window     -t "$SESSION:1"
+tm select-window     -t "$SESSION:0"
