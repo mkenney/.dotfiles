@@ -1,24 +1,37 @@
 #!/usr/bin/env python3
 """Record every live Claude Code session and the tmux pane it runs in.
 
-Writes ~/.local/state/claude-sessions/latest.md (plus a timestamped copy, the
-newest 50 kept) and latest.json, which claude-session-restore reads. Each entry gives the pane, its title (the workflow label), the
-session's directory and the exact `claude --resume` command, so after a crash
-the sessions to resume are the ones in the last snapshot, and nothing else.
+Writes nothing when tmux cannot be read (no server, or a server another tmux
+version started). Otherwise writes
+~/.local/state/claude-sessions/latest.json and latest.md on every run,
+and a timestamped copy of each (YYYYmmdd-HHMMSS.json and .md, the newest 50
+kept) whenever the list changes. claude-session-restore reads the JSON files.
+Each entry gives the pane, its title (the workflow label), the session's
+directory and the exact `claude --resume` command.
 
-Source: ~/.claude/sessions/<pid>.json, which Claude Code writes for each running
-interactive session. This is Claude Code's internal state, not a documented
-interface; check that the file still has `pid`, `sessionId`, `cwd` and `tmux`
-after a Claude Code update.
+Sources, in order:
+  1. ~/.claude/sessions/<pid>.json, which Claude Code writes for a running
+     interactive session. This is Claude Code's internal state, not a
+     documented interface; check it still has `pid`, `sessionId`, `cwd` and
+     `tmux` after a Claude Code update. Claude Code does not write it for every
+     process (seen 2026-12-14: a `claude --resume` process with only a .key
+     file there).
+  2. The process's own command line, for a `claude` process in a tmux pane with
+     no record: `--resume <id>`, `-r <id>` or `--session-id <id>`. After a
+     /clear in that process the session has a newer ID, so this one is older.
+  3. Otherwise the pane is listed as unidentified, with its title and
+     directory, so it is at least visible.
 """
 import glob
 import json
 import os
+import re
 import subprocess
 import time
 
 STATE_DIR = os.path.expanduser("~/.local/state/claude-sessions")
 KEEP = 50
+ID_OPTION = re.compile(r"(?:^|\s)(?:--resume|-r|--session-id)[= ]([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
 
 
 def alive(pid):
@@ -32,80 +45,166 @@ def alive(pid):
 
 
 def tmux_panes():
-    """pane id -> (location, title, window name)."""
+    """pane id -> dict(location, title, pane_pid, path), or None when tmux cannot be read.
+
+    None covers no server (after a crash) and a server this tmux binary cannot
+    talk to (a `brew upgrade tmux` with the old server still running). Either
+    way a snapshot would place every session "not in tmux", so main() writes
+    nothing and the last good snapshot stays the newest."""
     try:
         output = subprocess.run(
             ["tmux", "list-panes", "-a", "-F",
-             "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{window_name}\t#{pane_title}"],
+             "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_pid}"
+             "\t#{pane_current_path}\t#{pane_title}"],
             capture_output=True, text=True, timeout=5, check=True).stdout
     except (OSError, subprocess.SubprocessError):
-        return {}
+        return None
     panes = {}
     for line in output.splitlines():
-        pane_id, location, window_name, title = (line.split("\t") + ["", "", ""])[:4]
-        panes[pane_id] = (location, title, window_name)
+        pane_id, location, pane_pid, path, title = (line.split("\t") + [""] * 5)[:5]
+        panes[pane_id] = {"location": location, "title": title,
+                          "pane_pid": int(pane_pid or 0), "path": path}
     return panes
 
 
-def main():
+def processes():
+    """pid -> (parent pid, command line)."""
+    try:
+        output = subprocess.run(["ps", "-axo", "pid=,ppid=,command="],
+                                capture_output=True, text=True, timeout=5, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    table = {}
+    for line in output.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) >= 2:
+            table[int(fields[0])] = (int(fields[1]), fields[2] if len(fields) > 2 else "")
+    return table
+
+
+def is_claude(command):
+    executable = command.split(None, 1)[0] if command else ""
+    return os.path.basename(executable) == "claude"
+
+
+def pane_of(pid, table, pane_by_pid):
+    """The tmux pane whose first process is an ancestor of pid, or None."""
+    seen = set()
+    while pid and pid not in seen:
+        seen.add(pid)
+        if pid in pane_by_pid:
+            return pane_by_pid[pid]
+        pid = table.get(pid, (0, ""))[0]
+    return None
+
+
+def location_key(location):
+    try:
+        session, rest = location.split(":", 1)
+        window, pane = rest.split(".", 1)
+        return (session, int(window), int(pane))
+    except ValueError:
+        return (location, 1 << 30, 0)
+
+
+def collect():
+    """The live sessions, or None when tmux cannot be read."""
     panes = tmux_panes()
-    sessions = []
+    if panes is None:
+        return None
+    table = processes()
+    pane_by_pid = {pane["pane_pid"]: pane_id for pane_id, pane in panes.items()}
+    entries = []
+    recorded_pids = set()
+
     for path in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
         try:
             with open(path) as handle:
                 record = json.load(handle)
         except (OSError, ValueError):
             continue
-        if record.get("kind") != "interactive" or not alive(record.get("pid", 0)):
+        pid = record.get("pid", 0)
+        if record.get("kind") != "interactive" or not alive(pid):
             continue
+        recorded_pids.add(pid)
+        if under_claude(pid, table):
+            continue  # started by another session (a hook's `claude -p`), not a session of its own
         pane_id = (record.get("tmux") or "").rsplit(".", 1)[-1]
-        location, title, _ = panes.get(pane_id, ("not in tmux", "", ""))
-        sessions.append((location, title, record))
+        pane = panes.get(pane_id, {"location": "not in tmux", "title": ""})
+        entries.append({
+            "location": pane["location"], "title": pane["title"],
+            "name": record.get("name", ""), "status": record.get("status", ""),
+            "cwd": record["cwd"], "session_id": record["sessionId"], "source": "record",
+        })
 
-    def sort_key(item):
-        location = item[0]
-        try:
-            session, rest = location.split(":", 1)
-            window, pane = rest.split(".", 1)
-            return (session, int(window), int(pane))
-        except ValueError:
-            return (location, 0, 0)
+    for pid, (_, command) in table.items():
+        if pid in recorded_pids or not is_claude(command):
+            continue
+        pane_id = pane_of(pid, table, pane_by_pid)
+        if pane_id is None:
+            continue  # not in tmux, and no record: nothing to restore it into
+        if under_claude(pid, table):
+            continue  # started by another session (a hook's `claude -p`)
+        if " -p " in f" {command} " or " --print " in f" {command} ":
+            continue  # a headless run, not an interactive session
+        pane = panes[pane_id]
+        match = ID_OPTION.search(command)
+        entries.append({
+            "location": pane["location"], "title": pane["title"], "name": "", "status": "",
+            "cwd": pane["path"], "session_id": match.group(1) if match else "",
+            "source": "command line" if match else "unidentified",
+        })
 
-    sessions.sort(key=sort_key)
-    stamp = time.strftime("%Y-%m-%d %H:%M:%S %Z")
-    entries = [
-        {
-            "location": location,
-            "title": title,
-            "name": record.get("name", ""),
-            "status": record.get("status", ""),
-            "cwd": record["cwd"],
-            "session_id": record["sessionId"],
-        }
-        for location, title, record in sessions
-    ]
+    entries.sort(key=lambda entry: location_key(entry["location"]))
+    return entries
+
+
+def under_claude(pid, table):
+    """True when a `claude` process is an ancestor of pid."""
+    seen = {pid}
+    parent = table.get(pid, (0, ""))[0]
+    while parent and parent not in seen:
+        seen.add(parent)
+        parent_command = table.get(parent, (0, ""))[1]
+        if is_claude(parent_command):
+            return True
+        parent = table.get(parent, (0, ""))[0]
+    return False
+
+
+def render(entries, stamp):
     lines = [f"# Claude sessions live at {stamp}", ""]
-    for location, title, record in sessions:
-        lines += [
-            f"## {location} · {title or record.get('name') or '(no title)'}",
-            f"- status: {record.get('status', '?')}, name: {record.get('name', '')}",
-            "```",
-            f"cd {record['cwd']}",
-            f"claude --resume {record['sessionId']}",
-            "```",
-            "",
-        ]
-    if not sessions:
+    for entry in entries:
+        lines.append(f"## {entry['location']} · {entry['title'] or entry['name'] or '(no title)'}")
+        lines.append(f"- status: {entry['status'] or '?'}, name: {entry['name']}, source: {entry['source']}")
+        lines.append("```")
+        lines.append(f"cd {entry['cwd']}")
+        if entry["session_id"]:
+            lines.append(f"claude --resume {entry['session_id']}")
+        else:
+            lines.append("# no session ID: find it with `claude --resume` from this directory")
+        lines += ["```", ""]
+    if not entries:
         lines.append("No live Claude sessions.")
-    text = "\n".join(lines) + "\n"
+    return "\n".join(lines) + "\n"
+
+
+def write_atomically(path, text):
+    with open(path + ".tmp", "w") as handle:
+        handle.write(text)
+    os.replace(path + ".tmp", path)
+
+
+def main():
+    entries = collect()
+    if entries is None:
+        return  # tmux unreadable: keep the last good snapshot as the newest
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S %Z")
+    text = render(entries, stamp)
+    document = json.dumps({"taken_at": stamp, "sessions": entries}, indent=2) + "\n"
 
     os.makedirs(STATE_DIR, exist_ok=True)
-
-    # Machine-readable copy for claude-session-restore, written every run.
-    latest_json = os.path.join(STATE_DIR, "latest.json")
-    with open(latest_json + ".tmp", "w") as handle:
-        json.dump({"taken_at": stamp, "sessions": entries}, handle, indent=2)
-    os.replace(latest_json + ".tmp", latest_json)
+    write_atomically(os.path.join(STATE_DIR, "latest.json"), document)
 
     latest = os.path.join(STATE_DIR, "latest.md")
     try:
@@ -115,15 +214,14 @@ def main():
         previous = None
     if previous == text.split("\n", 1)[-1]:
         return  # nothing changed since the last snapshot
-    temporary = latest + ".tmp"
-    with open(temporary, "w") as handle:
-        handle.write(text)
-    os.replace(temporary, latest)
-    with open(os.path.join(STATE_DIR, time.strftime("%Y%m%d-%H%M%S.md")), "w") as handle:
-        handle.write(text)
-    history = sorted(glob.glob(os.path.join(STATE_DIR, "2*.md")))
-    for old in history[:-KEEP]:
-        os.remove(old)
+    write_atomically(latest, text)
+    name = time.strftime("%Y%m%d-%H%M%S")
+    write_atomically(os.path.join(STATE_DIR, name + ".md"), text)
+    write_atomically(os.path.join(STATE_DIR, name + ".json"), document)
+    for pattern in ("2*.md", "2*.json"):
+        history = sorted(glob.glob(os.path.join(STATE_DIR, pattern)))
+        for old in history[:-KEEP]:
+            os.remove(old)
 
 
 if __name__ == "__main__":

@@ -29,14 +29,16 @@ fi
 
 echo "initializing $SESSION session..."
 
-tm -2 new-session -d -s "$SESSION"
+# Start in the home directory: launchd runs this job from /, and every new
+# window or pane without its own -c starts in the session's directory.
+tm -2 new-session -d -s "$SESSION" -c "$HOME"
 
 tm rename-window     -t "$SESSION:0" 'scratch'
-tm new-window        -t "$SESSION:1"
-tm new-window        -t "$SESSION:2"
-tm new-window        -t "$SESSION:3"
-tm new-window        -t "$SESSION:4"
-tm new-window        -t "$SESSION:5"
+tm new-window        -t "$SESSION:1" -c "$HOME"
+tm new-window        -t "$SESSION:2" -c "$HOME"
+tm new-window        -t "$SESSION:3" -c "$HOME"
+tm new-window        -t "$SESSION:4" -c "$HOME"
+tm new-window        -t "$SESSION:5" -c "$HOME"
 
 # set recently used order
 tm select-window     -t "$SESSION:5"
