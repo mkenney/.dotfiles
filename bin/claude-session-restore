@@ -237,10 +237,18 @@ def window_panes(target, window):
     return panes
 
 
+TITLE_LOCK_SECONDS = 60
+
+
 def label_pane(pane_id, label):
+    # Claude Code sets the pane title by escape sequence when it resumes, which would replace the
+    # label. Block that while the session starts, then unset the pane option so later /clear and
+    # /rename can set the title again. run-shell -b runs in the tmux server, after this script exits.
     tmux("set-option", "-p", "-t", pane_id, "allow-set-title", "off")
     # tmux expands formats in a title (#{...}, #(command)); doubling # stops that.
     tmux("select-pane", "-t", pane_id, "-T", label.replace("#", "##"))
+    tmux("run-shell", "-b",
+         f"sleep {TITLE_LOCK_SECONDS}; tmux set-option -p -u -t {pane_id} allow-set-title")
 
 
 def restore_window(target, window, group, shell, existing):
